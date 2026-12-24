@@ -840,26 +840,32 @@
               <div>
                 <label for="lead-parent" class="field-label">Parent Name *</label>
                 <input id="lead-parent" name="mx_Parent_Name" type="text" maxlength="50" required autocomplete="name"
-                  placeholder="Full name" class="field">
+                  pattern=".*\S.*" title="Please enter the parent's full name" placeholder="Full name" class="field">
               </div>
               <div>
                 <label for="lead-student" class="field-label">Student Name *</label>
                 <input id="lead-student" name="FirstName" type="text" maxlength="100" required autocomplete="off"
-                  placeholder="Full name" class="field">
+                  pattern=".*\S.*" title="Please enter the student's full name" placeholder="Full name" class="field">
               </div>
               <div>
                 <label for="lead-email" class="field-label">Email *</label>
                 <input id="lead-email" name="EmailAddress" type="email" maxlength="100" required autocomplete="email"
+                  pattern="[^\s@]+@[^\s@]+\.[^\s@]{2,}" title="Please enter a valid email address (e.g. name@domain.com)"
                   placeholder="you@email.com" class="field">
               </div>
               <div>
                 <label for="lead-phone" class="field-label">Phone Number *</label>
                 <!-- pattern = 10 digits starting with 6, 7, 8 or 9 (Indian mobile) -->
-                <input id="lead-phone" name="Phone" type="tel" maxlength="10" required autocomplete="tel-national"
+                <input id="lead-phone" name="Phone" type="tel" maxlength="15" required autocomplete="tel-national"
                   placeholder="10-digit mobile" inputmode="numeric" pattern="[6-9][0-9]{9}"
-                  title="Enter a 10-digit mobile number" class="field">
+                  title="Enter a 10-digit Indian mobile number starting with 6, 7, 8, or 9" class="field">
               </div>
-              <div class="sm:col-span-2">
+              <div>
+                <label for="lead-dob" class="field-label">Date of Birth (Student) *</label>
+                <!-- type="date" sends the value as YYYY-MM-DD, the format the CRM expects; max is set to today in JS -->
+                <input id="lead-dob" name="mx_Date_of_Birth" type="date" min="2010-01-01" required class="field">
+              </div>
+              <div>
                 <label for="lead-grade" class="field-label">Grade *</label>
                 <!-- The values (PP1, Grade1 …) are the ones the CRM uses for Mokila -->
                 <select id="lead-grade" name="mx_Class" required class="field">
@@ -1408,12 +1414,14 @@
     // Silver Oaks LeadSquared CRM. These fixed fields are copied from silveroaks.co.in/enquiry-form
     // and are sent along with the details the visitor types in.
     const CRM_URL = 'https://web-in21.mxradon.com/t/FormTracker.aspx';
+    const CRM_LANDING_PAGE_ID = '7e69b31b-57d6-11ee-a797-02342baa918a';
     const CRM_FIXED_FIELDS = {
       mx_School_Campus: 'Hyderabad - Mokila',
       Source: 'mandm',
       mx_Academic_Year: '2027-2028',   // not asked in the form; Mokila only takes 2027-2028
       MXHOrgCode: '54281',
-      MXHLandingPageId: '7e69b31b-57d6-11ee-a797-02342baa918a',
+      MXHLandingPageId: CRM_LANDING_PAGE_ID,
+      MXLandingPageId: CRM_LANDING_PAGE_ID,
       MXHFormBehaviour: '1',
       MXHFormDataTransfer: '0',
       MXHRedirectUrl: 'https://www.silveroaks.co.in/thank-you/',
@@ -1426,31 +1434,210 @@
     // Pabbly Connect webhook URL (replace placeholder with your live webhook URL).
     const PABBLY_WEBHOOK_URL = 'https://connect.pabbly.com/webhook-listener/webhook/IjU3NjcwNTZkMDYzNDA0MzU1MjZlNTUzNSI_3D_pc/IjU3NjcwNTZhMDYzNzA0MzQ1MjZlNTUzYzUxMzci_pc';
 
-    // Sends the form's details to the CRM and Pabbly webhook in the background.
-    // "no-cors" = we can't read the reply, but the details are delivered.
-    // "keepalive" = the request finishes even though we open the thank-you page right after.
-    function sendLead(form) {
-      const data = new FormData(form);
-      for (const key in CRM_FIXED_FIELDS) {
-        data.append(key, CRM_FIXED_FIELDS[key]);
+    const SESSION_SUBMITTED_KEY = 'so-mokila-lead-submitted';
+    const LOCAL_FINGERPRINT_KEY = 'so-mokila-lead-fingerprints';
+    const DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
+    const REQUEST_TIMEOUT_MS = 2500;
+
+    const leadBox = document.getElementById('lead-box');
+    const leadForm = document.getElementById('lead-form');
+    const dobInput = document.getElementById('lead-dob');
+    const phoneInput = document.getElementById('lead-phone');
+    let isSubmitting = false;
+
+    function formatLocalDate(date) {
+      const year = date.getFullYear();
+      const month = String(date.getMonth() + 1).padStart(2, '0');
+      const day = String(date.getDate()).padStart(2, '0');
+      return year + '-' + month + '-' + day;
+    }
+
+    if (dobInput) {
+      dobInput.max = formatLocalDate(new Date());
+    }
+
+    function normalizePhone(raw) {
+      let digits = String(raw || '').replace(/\D/g, '');
+      if (digits.length >= 14 && digits.startsWith('0091')) {
+        digits = digits.slice(4);
+      } else if (digits.length >= 12 && digits.startsWith('91')) {
+        digits = digits.slice(2);
+      } else if (digits.length >= 11 && digits.startsWith('0')) {
+        digits = digits.slice(1);
       }
-      fetch(CRM_URL, { method: 'POST', mode: 'no-cors', body: data, keepalive: true }).catch(function () { });
+      return digits.slice(0, 10);
+    }
+
+    if (phoneInput) {
+      ['input', 'change', 'blur'].forEach(function (evt) {
+        phoneInput.addEventListener(evt, function () {
+          const normalized = normalizePhone(phoneInput.value);
+          if (phoneInput.value !== normalized) phoneInput.value = normalized;
+        });
+      });
+    }
+
+    leadForm.querySelectorAll('input, select').forEach(function (field) {
+      field.addEventListener('input', function () { field.setCustomValidity(''); });
+      field.addEventListener('change', function () { field.setCustomValidity(''); });
+    });
+
+    function getCookie(name) {
+      const prefix = name + '=';
+      const cookies = document.cookie ? document.cookie.split(';') : [];
+      for (let i = 0; i < cookies.length; i++) {
+        const part = cookies[i].trim();
+        if (part.indexOf(prefix) === 0) {
+          return decodeURIComponent(part.slice(prefix.length));
+        }
+      }
+      return '';
+    }
+
+    function hasSubmittedInSession() {
+      try { return sessionStorage.getItem(SESSION_SUBMITTED_KEY) === '1'; } catch (e) { return false; }
+    }
+    function markSubmittedInSession() {
+      try { sessionStorage.setItem(SESSION_SUBMITTED_KEY, '1'); } catch (e) { }
+    }
+
+    function readFingerprints() {
+      try {
+        const raw = localStorage.getItem(LOCAL_FINGERPRINT_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        const now = Date.now();
+        return parsed.filter(function (entry) {
+          return entry && typeof entry.fp === 'string' && typeof entry.ts === 'number' && (now - entry.ts) < DEDUP_WINDOW_MS;
+        });
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function getLeadFingerprint(fields) {
+      return [
+        fields.email.toLowerCase(),
+        fields.phone,
+        fields.studentName.toLowerCase(),
+        fields.dob,
+        fields.grade
+      ].join('|');
+    }
+
+    function isDuplicateFingerprint(fp) {
+      return readFingerprints().some(function (entry) { return entry.fp === fp; });
+    }
+
+    function rememberFingerprint(fp) {
+      try {
+        const list = readFingerprints().filter(function (entry) { return entry.fp !== fp; });
+        list.push({ fp: fp, ts: Date.now() });
+        localStorage.setItem(LOCAL_FINGERPRINT_KEY, JSON.stringify(list));
+      } catch (e) { }
+    }
+
+    function validateAndNormalizeForm(form) {
+      const parentEl = form.elements['mx_Parent_Name'];
+      const studentEl = form.elements['FirstName'];
+      const emailEl = form.elements['EmailAddress'];
+      const phoneEl = form.elements['Phone'];
+      const dobEl = form.elements['mx_Date_of_Birth'];
+      const gradeEl = form.elements['mx_Class'];
+      const consentEl = document.getElementById('lead-consent');
+
+      [parentEl, studentEl, emailEl, phoneEl, dobEl, gradeEl, consentEl].forEach(function (el) {
+        if (el) el.setCustomValidity('');
+      });
+
+      const parentName = parentEl.value.trim();
+      const studentName = studentEl.value.trim();
+      const email = emailEl.value.trim();
+      const phone = normalizePhone(phoneEl.value);
+      const dob = dobEl.value.trim();
+      const grade = gradeEl.value.trim();
+
+      parentEl.value = parentName;
+      studentEl.value = studentName;
+      emailEl.value = email;
+      phoneEl.value = phone;
+
+      if (!parentName) {
+        parentEl.setCustomValidity('Please enter the parent name.');
+      } else if (!studentName) {
+        studentEl.setCustomValidity('Please enter the student name.');
+      } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+        emailEl.setCustomValidity('Please enter a valid email address (e.g. name@domain.com).');
+      } else if (!/^[6-9]\d{9}$/.test(phone)) {
+        phoneEl.setCustomValidity('Enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+      } else {
+        const minDob = dobEl.min || '2010-01-01';
+        const maxDob = formatLocalDate(new Date());
+        dobEl.max = maxDob;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dob) || dob < minDob || dob > maxDob) {
+          dobEl.setCustomValidity('Please enter a valid student date of birth between ' + minDob + ' and ' + maxDob + '.');
+        }
+      }
+
+      if (!form.checkValidity()) {
+        form.reportValidity();
+        return null;
+      }
+
+      return {
+        parentName: parentName,
+        studentName: studentName,
+        email: email,
+        phone: phone,
+        dob: dob,
+        grade: grade
+      };
+    }
+
+    // Sends the form's details to the CRM and Pabbly webhook using URLSearchParams (application/x-www-form-urlencoded).
+    // "no-cors" = we can't read the reply, but the details are delivered.
+    // "keepalive" = the request finishes even if the visitor navigates right after.
+    function sendLead(fields) {
+      const requests = [];
+
+      const crmData = new URLSearchParams();
+      crmData.append('mx_Parent_Name', fields.parentName);
+      crmData.append('FirstName', fields.studentName);
+      crmData.append('EmailAddress', fields.email);
+      crmData.append('Phone', fields.phone);
+      crmData.append('mx_Date_of_Birth', fields.dob);
+      crmData.append('mx_Class', fields.grade);
+      for (const key in CRM_FIXED_FIELDS) {
+        crmData.append(key, CRM_FIXED_FIELDS[key]);
+      }
+      const prospectId = getCookie('ORG' + CRM_FIXED_FIELDS.MXHOrgCode);
+      if (prospectId) {
+        crmData.append('ProspectId', prospectId);
+      }
+
+      requests.push(
+        fetch(CRM_URL, { method: 'POST', mode: 'no-cors', body: crmData, keepalive: true }).catch(function () { })
+      );
 
       if (PABBLY_WEBHOOK_URL && PABBLY_WEBHOOK_URL.startsWith('http')) {
         const pabblyData = new URLSearchParams();
         pabblyData.append('Date/Timestamp', new Date().toISOString());
-        pabblyData.append('Parent Name', form.elements['mx_Parent_Name'].value.trim());
-        pabblyData.append('Student Name', form.elements['FirstName'].value.trim());
-        pabblyData.append('Email', form.elements['EmailAddress'].value.trim());
-        pabblyData.append('Phone', form.elements['Phone'].value.trim());
-        pabblyData.append('Grade', form.elements['mx_Class'].value);
+        pabblyData.append('Parent Name', fields.parentName);
+        pabblyData.append('Student Name', fields.studentName);
+        pabblyData.append('Email', fields.email);
+        pabblyData.append('Phone', fields.phone);
+        pabblyData.append('Date of Birth', fields.dob);
+        pabblyData.append('Grade', fields.grade);
+        pabblyData.append('Academic Year', CRM_FIXED_FIELDS.mx_Academic_Year);
         pabblyData.append('Source', 'international-school-mokila');
-        fetch(PABBLY_WEBHOOK_URL, { method: 'POST', mode: 'no-cors', body: pabblyData, keepalive: true }).catch(function () { });
+        requests.push(
+          fetch(PABBLY_WEBHOOK_URL, { method: 'POST', mode: 'no-cors', body: pabblyData, keepalive: true }).catch(function () { })
+        );
       }
-    }
 
-    const leadBox = document.getElementById('lead-box');
-    const leadForm = document.getElementById('lead-form');
+      return Promise.allSettled(requests);
+    }
 
     // Scroll to the form and tint it light blue briefly so it's clear where to fill in
     function goToForm() {
@@ -1458,12 +1645,16 @@
       gsap.fromTo(leadBox, { backgroundColor: '#d6e8f5' }, { backgroundColor: '#ffffff', duration: 1.6, delay: 1.1, clearProps: 'backgroundColor' });
     }
 
-    // Every "Fee Structure" / "Mini Brochure" button takes the visitor to the form.
-    // The PDFs are only handed out on the thank-you page, after the form is submitted.
+    // Every "Fee Structure" / "Mini Brochure" button takes the visitor to the form,
+    // or straight to the thank-you/downloads page if they already submitted in this session.
     // (Listening on the whole page also covers the copied buttons in the sliding words band.)
     document.addEventListener('click', function (event) {
       const button = event.target.closest('[data-download]');
       if (!button) return;
+      if (hasSubmittedInSession()) {
+        window.location.href = 'thank-you.html';
+        return;
+      }
       goToForm();
     });
 
@@ -1471,17 +1662,37 @@
     const SPINNER = '<span class="h-5 w-5 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>';
     const TICK = '<svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 
-    // The browser checks the required fields, the phone pattern and the consent box before "submit" fires.
-    leadForm.addEventListener('submit', function (event) {
+    // Validate, deduplicate, await CRM + webhook delivery (with fallback timeout), then open thank-you page.
+    leadForm.addEventListener('submit', async function (event) {
       event.preventDefault();
+      if (isSubmitting) return;
 
+      const fields = validateAndNormalizeForm(leadForm);
+      if (!fields) return;
+
+      isSubmitting = true;
       const submitButton = document.getElementById('lead-submit');
       submitButton.disabled = true;
 
       const thankYouPage = 'thank-you.html';
-      sendLead(leadForm);
+      const fingerprint = getLeadFingerprint(fields);
+      const isDuplicate = isDuplicateFingerprint(fingerprint);
+
+      let sendPromise = Promise.resolve();
+      if (!isDuplicate) {
+        sendPromise = sendLead(fields);
+        rememberFingerprint(fingerprint);
+      }
+      markSubmittedInSession();
+
+      const waitForRequests = Promise.race([
+        sendPromise,
+        new Promise(function (resolve) { setTimeout(resolve, REQUEST_TIMEOUT_MS); })
+      ]);
 
       if (reduceMotion) {
+        submitButton.textContent = 'Submitting...';
+        await waitForRequests;
         window.location.href = thankYouPage;
         return;
       }
@@ -1493,20 +1704,26 @@
       const transition = document.getElementById('page-transition');
 
       submitButton.innerHTML = SPINNER;                       // 1. button shows a spinner
-      gsap.timeline({ onComplete: function () { window.location.href = thankYouPage; } })
-        .to({}, { duration: 0.7 })
-        .call(function () { submitButton.innerHTML = TICK; }) // 2. spinner turns into a tick
-        .fromTo(submitButton, { scale: 0.96 }, { scale: 1, duration: 0.3, ease: 'back.out(3)' })
-        .fromTo(transition,                                     // 3. blue circle fills the screen
-          { clipPath: 'circle(0px at ' + x + 'px ' + y + 'px)' },
-          { clipPath: 'circle(150vmax at ' + x + 'px ' + y + 'px)', duration: 0.9, ease: 'power3.inOut' },
-          '+=0.2');
+      const animPromise = new Promise(function (resolve) {
+        gsap.timeline({ onComplete: resolve })
+          .to({}, { duration: 0.7 })
+          .call(function () { submitButton.innerHTML = TICK; }) // 2. spinner turns into a tick
+          .fromTo(submitButton, { scale: 0.96 }, { scale: 1, duration: 0.3, ease: 'back.out(3)' })
+          .fromTo(transition,                                     // 3. blue circle fills the screen
+            { clipPath: 'circle(0px at ' + x + 'px ' + y + 'px)' },
+            { clipPath: 'circle(150vmax at ' + x + 'px ' + y + 'px)', duration: 0.9, ease: 'power3.inOut' },
+            '+=0.2');
+      });
+
+      await Promise.all([waitForRequests, animPromise]);
+      window.location.href = thankYouPage;
     });
 
     // If the visitor comes back with the browser's Back button, the page may be restored
     // exactly as it was (blue screen). Reset it so the page is usable again.
     window.addEventListener('pageshow', function (event) {
       if (!event.persisted) return;
+      isSubmitting = false;
       gsap.set('#page-transition', { clipPath: 'circle(0px at 50% 50%)' });
       const submitButton = document.getElementById('lead-submit');
       submitButton.disabled = false;
@@ -1517,7 +1734,10 @@
   <!--LeadSquared Tracking Code Start-->
   <script type="text/javascript" src="https://web-in21.mxradon.com/t/Tracker.js"></script>
   <script type="text/javascript">
-    pidTracker('54281');
+    if (typeof pidTracker === 'function' && !window.__lsqPidTracked) {
+      window.__lsqPidTracked = true;
+      pidTracker('54281');
+    }
   </script>
   <!--LeadSquared Tracking Code End-->
 </body>
